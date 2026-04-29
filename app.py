@@ -6,6 +6,7 @@ from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 import re, zipfile, io
 from datetime import datetime
+from netsuite import NetSuiteClient
 
 # ─── PALETTE ──────────────────────────────────────────────────────────────────
 NAVY='1F3864'; BLUE='2E75B6'; D_BLUE='1F4E79'; L_BLUE='D9E1F2'
@@ -125,6 +126,21 @@ def name_from_filename(fname):
     name = fname.rsplit('.',1)[0]
     name = re.sub(r'\s*\(\d+\)\s*$','',name).strip()
     return name
+
+def _period_end(bank_data):
+    """Extract statement end date from bank_data as YYYY-MM-DD string."""
+    period = bank_data.get('period', '')
+    for pat, fmts in [
+        (r'(?:to|–|-)\s*(\d{1,2}/\d{1,2}/\d{4})', ['%m/%d/%Y']),
+        (r'(?:to|–|-)\s*(\d{1,2}/\d{1,2}/\d{2})',  ['%m/%d/%y']),
+        (r'to\s+(\w+ \d+, \d{4})',                   ['%B %d, %Y']),
+    ]:
+        m = re.search(pat, period, re.IGNORECASE)
+        if m:
+            for fmt in fmts:
+                try: return datetime.strptime(m.group(1).strip(), fmt).strftime('%Y-%m-%d')
+                except: pass
+    return datetime.now().strftime('%Y-%m-%d')
 
 def extract_bank_data(pdf_bytes, bank_choice):
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
@@ -573,6 +589,35 @@ st.markdown("""
 </style>
 """,unsafe_allow_html=True)
 
+# ── NetSuite sidebar ──────────────────────────────────────────────────────────
+with st.sidebar:
+    st.markdown("### 🔗 NetSuite")
+    ns_on = st.toggle("Fetch from NetSuite", value=False, key='ns_on')
+    ns_client = None
+    if ns_on:
+        try:    _ns_cfg = dict(st.secrets.get("netsuite", {}))
+        except: _ns_cfg = {}
+        ns_acct = st.text_input("Account ID",      value=_ns_cfg.get("account_id",""),      key='ns_acct_id')
+        ns_ck   = st.text_input("Consumer Key",    value=_ns_cfg.get("consumer_key",""),    type="password", key='ns_ck')
+        ns_cs   = st.text_input("Consumer Secret", value=_ns_cfg.get("consumer_secret",""), type="password", key='ns_cs')
+        ns_ti   = st.text_input("Token ID",        value=_ns_cfg.get("token_id",""),        type="password", key='ns_ti')
+        ns_ts   = st.text_input("Token Secret",    value=_ns_cfg.get("token_secret",""),    type="password", key='ns_ts')
+        if all([ns_acct, ns_ck, ns_cs, ns_ti, ns_ts]):
+            ns_client = NetSuiteClient(ns_acct, ns_ck, ns_cs, ns_ti, ns_ts)
+            if 'ns_bank_accts' not in st.session_state:
+                with st.spinner("Connecting to NetSuite..."):
+                    try:
+                        st.session_state.ns_bank_accts = ns_client.get_bank_accounts()
+                        st.success(f"Connected — {len(st.session_state.ns_bank_accts)} bank accounts found")
+                    except Exception as e:
+                        st.error(f"Connection failed: {e}")
+                        st.session_state.ns_bank_accts = []
+            if st.button("🔄 Refresh accounts"):
+                del st.session_state['ns_bank_accts']
+                st.rerun()
+        else:
+            st.info("Enter all 5 credentials to connect.")
+
 # ── App Header ────────────────────────────────────────────────────────────────
 st.markdown("""
 <div style="background:linear-gradient(135deg,#1F3864 0%,#2E75B6 60%,#1F7860 100%);
@@ -605,10 +650,24 @@ for i in range(st.session_state.n_accounts):
         f1,f2,f3=st.columns(3)
         pdf_file=f1.file_uploader('🏦  Bank Statement PDF',type=['pdf'],key=f'pdf_{i}',
                                    help='Download from your bank portal')
-        rec_file=f2.file_uploader('📋  Rec Detail  (NetSuite XLS)',type=['xls','xlsx'],key=f'rec_{i}',
-                                   help='Export from NetSuite Reconciliation Detail report')
-        gl_file =f3.file_uploader('📒  GL Individual  (NetSuite XLS)',type=['xls','xlsx'],key=f'gl_{i}',
-                                   help='Export from NetSuite Individual GL report')
+
+        use_ns_i = ns_on and ns_client is not None
+        ns_acct_id_i = None
+        if use_ns_i:
+            ns_accts = st.session_state.get('ns_bank_accts', [])
+            if ns_accts:
+                opts = [name for _, name in ns_accts]
+                sel  = f2.selectbox('📋  NetSuite Bank Account', opts, key=f'ns_sel_{i}')
+                ns_acct_id_i = ns_accts[opts.index(sel)][0]
+                f3.info("Rec Detail & GL will be fetched live from NetSuite.")
+            else:
+                f2.warning("No NetSuite accounts loaded — check sidebar connection.")
+            rec_file = None; gl_file = None
+        else:
+            rec_file=f2.file_uploader('📋  Rec Detail  (NetSuite XLS)',type=['xls','xlsx'],key=f'rec_{i}',
+                                       help='Export from NetSuite Reconciliation Detail report')
+            gl_file =f3.file_uploader('📒  GL Individual  (NetSuite XLS)',type=['xls','xlsx'],key=f'gl_{i}',
+                                       help='Export from NetSuite Individual GL report')
 
         # Auto-populate account name from PDF filename
         name_key=f'name_{i}'; prev_key=f'_prev_pdf_{i}'
@@ -621,7 +680,8 @@ for i in range(st.session_state.n_accounts):
         name=c1.text_input('Account Name',key=name_key,placeholder='Auto-filled from PDF filename — edit if needed')
         bank=c2.selectbox('Bank',['Auto-detect']+BANKS,key=f'bank_{i}')
         sub =c3.text_input('Subsidiary',key=f'sub_{i}',placeholder='e.g.  Valsoft France SARL')
-        accounts.append({'name':name,'bank':bank,'sub':sub,'pdf':pdf_file,'rec':rec_file,'gl':gl_file})
+        accounts.append({'name':name,'bank':bank,'sub':sub,'pdf':pdf_file,'rec':rec_file,'gl':gl_file,
+                         'use_ns':use_ns_i,'ns_account_id':ns_acct_id_i})
 
 st.markdown("---")
 
@@ -631,18 +691,34 @@ if st.button('⚙️  Generate Reconciliations',type='primary'):
 
     for i,acct in enumerate(accounts):
         label=acct['name'] or f'Account {i+1}'
-        if not all([acct['pdf'],acct['rec'],acct['gl']]):
-            errors.append(f'**{label}**: Missing files — upload all 3.'); continue
+        use_ns = acct.get('use_ns') and ns_client
+
+        if use_ns:
+            if not acct['pdf']: errors.append(f'**{label}**: Missing bank PDF.'); continue
+            if not acct.get('ns_account_id'): errors.append(f'**{label}**: No NetSuite account selected.'); continue
+        else:
+            if not all([acct['pdf'],acct['rec'],acct['gl']]):
+                errors.append(f'**{label}**: Missing files — upload all 3.'); continue
 
         acct['pdf'].seek(0)
         bank_data,err=extract_bank_data(acct['pdf'].read(),acct['bank'])
         if err: errors.append(f'**{label}** (PDF): {err}'); continue
 
-        rec_bal,as_of,acc_name,rec_rows=parse_rec_detail(acct['rec'].read())
-        if rec_bal is None: errors.append(f'**{label}** (Rec Detail): Could not extract balance.'); continue
+        if use_ns:
+            period_end=_period_end(bank_data)
+            try:
+                rec_bal,as_of,acc_name,rec_rows=ns_client.fetch_rec_detail(acct['ns_account_id'],period_end)
+                if rec_bal is None: errors.append(f'**{label}** (NetSuite Rec): No reconciliation found for {period_end}.'); continue
+                gl_bal,err,gl_rows=ns_client.fetch_gl(acct['ns_account_id'],as_of or period_end)
+                if gl_bal is None: errors.append(f'**{label}** (NetSuite GL): {err}'); continue
+            except Exception as e:
+                errors.append(f'**{label}** (NetSuite): {e}'); continue
+        else:
+            rec_bal,as_of,acc_name,rec_rows=parse_rec_detail(acct['rec'].read())
+            if rec_bal is None: errors.append(f'**{label}** (Rec Detail): Could not extract balance.'); continue
 
-        gl_bal,err,gl_rows=parse_gl(acct['gl'].read(),as_of)
-        if gl_bal is None: errors.append(f'**{label}** (GL): {err}'); continue
+            gl_bal,err,gl_rows=parse_gl(acct['gl'].read(),as_of)
+            if gl_bal is None: errors.append(f'**{label}** (GL): {err}'); continue
 
         currency=''
         for row in (gl_rows or []):
