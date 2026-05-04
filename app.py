@@ -96,36 +96,43 @@ def _vnb_data(t):
             'period':pr.group(1) if pr else '','opening_balance':_amt(bb.group(1)) if bb else None,
             'ending_balance':_amt(eb.group(1)) if eb else None,'transactions':txns,'note':''}
 
+def _td_closing_bal(t):
+    # Find "Closing balance" or "Current balance" label, then take the LAST $ amount
+    # within the next 300 chars — handles both single-line and two-column pdfplumber layouts
+    m=re.search(r'(?:[Cc]losing|[Cc]urrent)\s+balance\s+as\s+of\s+\w+\s+\d+,\s+\d{4}',t)
+    if m:
+        amounts=re.findall(r'\$([\d,]+\.\d{2})',t[m.end():m.end()+300])
+        return _amt(amounts[-1]) if amounts else None
+    found=re.findall(r'(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d+,\s+\d{4}.+\$([\d,]+\.\d{2})\s*$',t,re.MULTILINE)
+    return _amt(found[-1]) if found else None
+
 def _td_data(t):
-    # TD Business Central: find "Current balance" then grab the nearest $ amount after it
-    # Uses [\s\S]{0,400}? to handle any column layout pdfplumber may produce
-    cur_bal=re.search(r'[Cc]urrent\s+balance\s+as\s+of[\s\S]{0,400}?\$([\d,]+\.\d{2})',t)
-    open_bal=re.search(r'[Oo]pening\s+balance\s+as\s+of[\s\S]{0,400}?\$([\d,]+\.\d{2})',t)
-    as_of=re.search(r'[Cc]urrent\s+balance\s+as\s+of\s+(\w+\s+\d+,\s+\d{4})',t)
+    cb_m=re.search(r'(?:[Cc]losing|[Cc]urrent)\s+balance\s+as\s+of\s+(\w+\s+\d+,\s+\d{4})',t)
+    ob_m=re.search(r'[Oo]pening\s+balance\s+as\s+of\s+\w+\s+\d+,\s+\d{4}',t)
+    ending=_td_closing_bal(t)
+    # Opening balance: last $ amount within 300 chars of "Opening balance" label
+    opening=None
+    if ob_m:
+        ob_amts=re.findall(r'\$([\d,]+\.\d{2})',t[ob_m.end():ob_m.end()+200])
+        opening=_amt(ob_amts[0]) if ob_amts else None
     # Account: "0360 0360013177952" style or legacy 7-digit
     ac=re.search(r'(\d{4}\s+\d{10,})',t) or re.search(r'(\d{7})',t)
-    # Currency: look for 3-letter code after any $ amount (e.g. "$418,372.09 AUD")
+    # Currency: 3-letter code after any $ amount
     cr=re.search(r'\$[\d,]+\.\d{2}\s+([A-Z]{3})',t)
     currency=cr.group(1) if cr else 'USD'
     # Period
     pr=re.search(r'Filter:\s*(\w+\s+\d+,\s+\d{4})\s*-\s*(\w+\s+\d+,\s+\d{4})',t)
-    period=f"{pr.group(1)} to {pr.group(2)}" if pr else (as_of.group(1) if as_of else '')
+    period=f"{pr.group(1)} to {pr.group(2)}" if pr else (cb_m.group(1) if cb_m else '')
     # Transactions — Business Central: date  valuedate  ptccode  ref  description  amount
     MO=r'(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)'
     txns_new=[{'date':m.group(1),'description':m.group(2).strip(),
                'amount':float(m.group(3).replace('$','').replace(',','')),
                'balance':''}
               for m in re.finditer(rf'^({MO}\s+\d+,\s+\d{{4}})\s+{MO}\s+\d+,\s+\d{{4}}\s+\S+\s+\S+\s+(.+?)\s+(-?\$[\d,]+\.\d{{2}})\s*$',t,re.MULTILINE)]
-    # Legacy format fallback: date  description  $amount  $balance
     txns_old=[{'date':m.group(1),'description':m.group(2).strip(),'amount':_amt(m.group(3)),'balance':_amt(m.group(4))}
               for m in re.finditer(rf'^({MO}\s+\d+,\s+\d{{4}})\s+(.+?)\s+\$([\d,]+\.\d{{2}})\s+\$([\d,]+\.\d{{2}})\s*$',t,re.MULTILINE)]
     txns=txns_new if txns_new else txns_old
-    if cur_bal:
-        ending=_amt(cur_bal.group(1)); opening=_amt(open_bal.group(1)) if open_bal else None
-        note='TD Business Central statement'
-    else:
-        ending=txns[-1]['balance'] if txns else None; opening=None
-        note='Online banking export — not an official bank statement'
+    note='TD Business Central statement' if cb_m else 'Online banking export — not an official bank statement'
     return {'bank':'TD','account':ac.group(1) if ac else '','currency':currency,
             'period':period,'opening_balance':opening,'ending_balance':ending,
             'transactions':txns,'note':note}
@@ -135,7 +142,7 @@ PARSERS={'BOA':lambda t:_amt(re.search(r'ENDING BALANCE\s+([\d,]+\.\d{2})',t).gr
          'BMO':lambda t:_amt(re.search(r'YOUR ENDING BALANCE WAS\s+([\d,]+\.\d{2})',t).group(1)) if re.search(r'YOUR ENDING BALANCE WAS\s+([\d,]+\.\d{2})',t) else None,
          'BNP':lambda t:_amt(re.findall(r'Closing balance\s*#\s*\d+\s*-\s*([\d,]+\.\d{2})',t)[-1]) if re.findall(r'Closing balance\s*#\s*\d+\s*-\s*([\d,]+\.\d{2})',t) else None,
          'VNB':lambda t:_amt(re.search(r'Ending Balance\s+\$?\s*([\d,]+\.\d{2})',t).group(1)) if re.search(r'Ending Balance\s+\$?\s*([\d,]+\.\d{2})',t) else None,
-         'TD': lambda t:_amt(re.search(r'[Cc]urrent\s+balance\s+as\s+of[\s\S]{0,400}?\$([\d,]+\.\d{2})',t).group(1)) if re.search(r'[Cc]urrent\s+balance\s+as\s+of[\s\S]{0,400}?\$([\d,]+\.\d{2})',t) else (_amt(re.findall(r'(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d+,\s+\d{4}.+\$([\d,]+\.\d{2})\s*$',t,re.MULTILINE)[-1]) if re.findall(r'(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d+,\s+\d{4}.+\$([\d,]+\.\d{2})\s*$',t,re.MULTILINE) else None)}
+         'TD': lambda t:_td_closing_bal(t)}
 BANKS=['BOA','BMO','BNP','VNB','TD']
 
 def _auto_detect(t):
@@ -222,6 +229,33 @@ def parse_gl(b,as_of=''):
     if m:
         try: cutoff=datetime(int(m.group(1)),int(m.group(2)),int(m.group(3)))
         except: pass
+
+    # Find "Amount (Foreign Currency)" column dynamically
+    fc_col=None
+    for row in rows:
+        for ci,cell in enumerate(row):
+            if cell and 'Amount (Foreign Currency)' in str(cell):
+                fc_col=ci; break
+        if fc_col is not None: break
+
+    if fc_col is not None:
+        total=0.0
+        for row in rows:
+            if len(row)<=fc_col or row[fc_col] is None: continue
+            first=str(row[0]).strip() if row[0] else ''
+            # Skip header/total/label rows
+            if any(kw in first for kw in ('Amount (Foreign','Name','Total','Opening','Valsoft','General Ledger')): continue
+            if cutoff and len(row)>1 and row[1]:
+                dm=re.search(r'(\d{4})-(\d{1,2})-(\d{1,2})',str(row[1]))
+                if dm:
+                    try:
+                        if datetime(int(dm.group(1)),int(dm.group(2)),int(dm.group(3)))>cutoff: continue
+                    except: pass
+            try: total+=float(row[fc_col])
+            except: pass
+        return (round(total,2),'',rows)
+
+    # Fallback: last value in column 21 (Balance)
     last=None
     for row in rows:
         if len(row)<22 or row[21] is None: continue
@@ -704,8 +738,13 @@ for i in range(st.session_state.n_accounts):
         name=c1.text_input('Account Name',key=name_key,placeholder='Auto-filled from PDF filename — edit if needed')
         bank=c2.selectbox('Bank',['Auto-detect']+BANKS,key=f'bank_{i}')
         sub =c3.text_input('Subsidiary',key=f'sub_{i}',placeholder='e.g.  Valsoft France SARL')
+
+        with st.expander('✏️  Manual balance override  (use if auto-detection picks wrong number)',expanded=False):
+            manual_bal=st.number_input('Bank Statement Closing Balance',min_value=0.0,value=0.0,
+                                        step=0.01,format='%.2f',key=f'manual_bal_{i}',
+                                        help='Enter the closing balance exactly as shown on the bank statement. Leave at 0 to use auto-detection.')
         accounts.append({'name':name,'bank':bank,'sub':sub,'pdf':pdf_file,'rec':rec_file,'gl':gl_file,
-                         'use_ns':use_ns_i,'ns_account_id':ns_acct_id_i})
+                         'use_ns':use_ns_i,'ns_account_id':ns_acct_id_i,'manual_bal':manual_bal if manual_bal!=0.0 else None})
 
 st.markdown("---")
 
@@ -726,7 +765,9 @@ if st.button('⚙️  Generate Reconciliations',type='primary'):
 
         acct['pdf'].seek(0)
         bank_data,err=extract_bank_data(acct['pdf'].read(),acct['bank'])
-        if err: errors.append(f'**{label}** (PDF): {err}'); continue
+        if err and not acct.get('manual_bal'): errors.append(f'**{label}** (PDF): {err}'); continue
+        if bank_data is None: bank_data={}
+        if acct.get('manual_bal'): bank_data['balance']=acct['manual_bal']
 
         if use_ns:
             period_end=_period_end(bank_data)
