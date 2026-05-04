@@ -97,21 +97,45 @@ def _vnb_data(t):
             'ending_balance':_amt(eb.group(1)) if eb else None,'transactions':txns,'note':''}
 
 def _td_data(t):
-    ac=re.search(r'(\d{7})',t)
+    # TD Business Central: find "Current balance" then grab the nearest $ amount after it
+    # Uses [\s\S]{0,400}? to handle any column layout pdfplumber may produce
+    cur_bal=re.search(r'[Cc]urrent\s+balance\s+as\s+of[\s\S]{0,400}?\$([\d,]+\.\d{2})',t)
+    open_bal=re.search(r'[Oo]pening\s+balance\s+as\s+of[\s\S]{0,400}?\$([\d,]+\.\d{2})',t)
+    as_of=re.search(r'[Cc]urrent\s+balance\s+as\s+of\s+(\w+\s+\d+,\s+\d{4})',t)
+    # Account: "0360 0360013177952" style or legacy 7-digit
+    ac=re.search(r'(\d{4}\s+\d{10,})',t) or re.search(r'(\d{7})',t)
+    # Currency: look for 3-letter code after any $ amount (e.g. "$418,372.09 AUD")
+    cr=re.search(r'\$[\d,]+\.\d{2}\s+([A-Z]{3})',t)
+    currency=cr.group(1) if cr else 'USD'
+    # Period
     pr=re.search(r'Filter:\s*(\w+\s+\d+,\s+\d{4})\s*-\s*(\w+\s+\d+,\s+\d{4})',t)
-    txns=[{'date':m.group(1),'description':m.group(2).strip(),'amount':_amt(m.group(3)),'balance':_amt(m.group(4))}
-          for m in re.finditer(r'^((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d+,\s+\d{4})\s+(.+?)\s+\$([\d,]+\.\d{2})\s+\$([\d,]+\.\d{2})\s*$',t,re.MULTILINE)]
-    return {'bank':'TD','account':ac.group(1) if ac else '','currency':'USD',
-            'period':f"{pr.group(1)} to {pr.group(2)}" if pr else '',
-            'opening_balance':None,'ending_balance':txns[-1]['balance'] if txns else None,
-            'transactions':txns,'note':'Online banking export — not an official bank statement'}
+    period=f"{pr.group(1)} to {pr.group(2)}" if pr else (as_of.group(1) if as_of else '')
+    # Transactions — Business Central: date  valuedate  ptccode  ref  description  amount
+    MO=r'(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)'
+    txns_new=[{'date':m.group(1),'description':m.group(2).strip(),
+               'amount':float(m.group(3).replace('$','').replace(',','')),
+               'balance':''}
+              for m in re.finditer(rf'^({MO}\s+\d+,\s+\d{{4}})\s+{MO}\s+\d+,\s+\d{{4}}\s+\S+\s+\S+\s+(.+?)\s+(-?\$[\d,]+\.\d{{2}})\s*$',t,re.MULTILINE)]
+    # Legacy format fallback: date  description  $amount  $balance
+    txns_old=[{'date':m.group(1),'description':m.group(2).strip(),'amount':_amt(m.group(3)),'balance':_amt(m.group(4))}
+              for m in re.finditer(rf'^({MO}\s+\d+,\s+\d{{4}})\s+(.+?)\s+\$([\d,]+\.\d{{2}})\s+\$([\d,]+\.\d{{2}})\s*$',t,re.MULTILINE)]
+    txns=txns_new if txns_new else txns_old
+    if cur_bal:
+        ending=_amt(cur_bal.group(1)); opening=_amt(open_bal.group(1)) if open_bal else None
+        note='TD Business Central statement'
+    else:
+        ending=txns[-1]['balance'] if txns else None; opening=None
+        note='Online banking export — not an official bank statement'
+    return {'bank':'TD','account':ac.group(1) if ac else '','currency':currency,
+            'period':period,'opening_balance':opening,'ending_balance':ending,
+            'transactions':txns,'note':note}
 
 DATA_PARSERS={'BOA':_boa_data,'BMO':_bmo_data,'BNP':_bnp_data,'VNB':_vnb_data,'TD':_td_data}
 PARSERS={'BOA':lambda t:_amt(re.search(r'ENDING BALANCE\s+([\d,]+\.\d{2})',t).group(1)) if re.search(r'ENDING BALANCE\s+([\d,]+\.\d{2})',t) else None,
          'BMO':lambda t:_amt(re.search(r'YOUR ENDING BALANCE WAS\s+([\d,]+\.\d{2})',t).group(1)) if re.search(r'YOUR ENDING BALANCE WAS\s+([\d,]+\.\d{2})',t) else None,
          'BNP':lambda t:_amt(re.findall(r'Closing balance\s*#\s*\d+\s*-\s*([\d,]+\.\d{2})',t)[-1]) if re.findall(r'Closing balance\s*#\s*\d+\s*-\s*([\d,]+\.\d{2})',t) else None,
          'VNB':lambda t:_amt(re.search(r'Ending Balance\s+\$?\s*([\d,]+\.\d{2})',t).group(1)) if re.search(r'Ending Balance\s+\$?\s*([\d,]+\.\d{2})',t) else None,
-         'TD': lambda t:_amt(re.findall(r'(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d+,\s+\d{4}.+\$([\d,]+\.\d{2})\s*$',t,re.MULTILINE)[-1]) if re.findall(r'(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d+,\s+\d{4}.+\$([\d,]+\.\d{2})\s*$',t,re.MULTILINE) else None}
+         'TD': lambda t:_amt(re.search(r'[Cc]urrent\s+balance\s+as\s+of[\s\S]{0,400}?\$([\d,]+\.\d{2})',t).group(1)) if re.search(r'[Cc]urrent\s+balance\s+as\s+of[\s\S]{0,400}?\$([\d,]+\.\d{2})',t) else (_amt(re.findall(r'(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d+,\s+\d{4}.+\$([\d,]+\.\d{2})\s*$',t,re.MULTILINE)[-1]) if re.findall(r'(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d+,\s+\d{4}.+\$([\d,]+\.\d{2})\s*$',t,re.MULTILINE) else None)}
 BANKS=['BOA','BMO','BNP','VNB','TD']
 
 def _auto_detect(t):
