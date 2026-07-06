@@ -739,12 +739,18 @@ for i in range(st.session_state.n_accounts):
         bank=c2.selectbox('Bank',['Auto-detect']+BANKS,key=f'bank_{i}')
         sub =c3.text_input('Subsidiary',key=f'sub_{i}',placeholder='e.g.  Valsoft France SARL')
 
-        with st.expander('✏️  Manual balance override  (use if auto-detection picks wrong number)',expanded=False):
-            manual_bal=st.number_input('Bank Statement Closing Balance',min_value=0.0,value=0.0,
-                                        step=0.01,format='%.2f',key=f'manual_bal_{i}',
-                                        help='Enter the closing balance exactly as shown on the bank statement. Leave at 0 to use auto-detection.')
+        with st.expander('✏️  Manual balance override  (rarely needed)',expanded=False):
+            use_override=st.checkbox('Override auto-detected balance',key=f'use_override_{i}',
+                                     help='Check this to manually specify the closing balance from the bank statement.')
+            manual_bal=None
+            if use_override:
+                manual_bal=st.number_input('Bank statement closing balance',value=0.0,
+                                           step=0.01,format='%.2f',key=f'manual_bal_{i}',
+                                           help='Enter the closing balance exactly as shown on the bank statement.')
+            else:
+                st.caption('Leave blank to use the auto-detected balance from the PDF.')
         accounts.append({'name':name,'bank':bank,'sub':sub,'pdf':pdf_file,'rec':rec_file,'gl':gl_file,
-                         'use_ns':use_ns_i,'ns_account_id':ns_acct_id_i,'manual_bal':manual_bal if manual_bal!=0.0 else None})
+                         'use_ns':use_ns_i,'ns_account_id':ns_acct_id_i,'manual_bal':manual_bal if use_override else None})
 
 st.markdown("---")
 
@@ -765,9 +771,9 @@ if st.button('⚙️  Generate Reconciliations',type='primary'):
 
         acct['pdf'].seek(0)
         bank_data,err=extract_bank_data(acct['pdf'].read(),acct['bank'])
-        if err and not acct.get('manual_bal'): errors.append(f'**{label}** (PDF): {err}'); continue
+        if err and acct.get('manual_bal') is None: errors.append(f'**{label}** (PDF): {err}'); continue
         if bank_data is None: bank_data={}
-        if acct.get('manual_bal'): bank_data['balance']=acct['manual_bal']
+        if acct.get('manual_bal') is not None: bank_data['balance']=acct['manual_bal']
 
         if use_ns:
             period_end=_period_end(bank_data)
