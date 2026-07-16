@@ -12,6 +12,30 @@ TRACKER_FILE = Path(__file__).parent / 'rec_tracker.json'
 REPORTS_DIR  = Path(__file__).parent / 'reports'
 REPORTS_DIR.mkdir(exist_ok=True)
 
+# ── Password gate ──────────────────────────────────────────────────────────────
+if not st.session_state.get('authenticated'):
+    st.markdown("""
+<div style="max-width:400px;margin:6rem auto 0;padding:2.5rem;background:white;
+  border-radius:20px;box-shadow:0 8px 40px rgba(20,41,90,0.14);
+  border-top:4px solid #C9A84C;text-align:center;">
+  <div style="font-size:2rem;margin-bottom:0.5rem;">🔒</div>
+  <div style="color:#14294A;font-weight:800;font-size:1.2rem;margin-bottom:0.3rem;">VBS Reconciliation Suite</div>
+  <div style="color:#6A82A8;font-size:0.8rem;margin-bottom:1.5rem;">Valsoft Corporation · Authorized Access Only</div>
+</div>
+""", unsafe_allow_html=True)
+    _pwd = st.text_input('Password', type='password', placeholder='Enter access password…', label_visibility='collapsed')
+    if _pwd:
+        try:
+            _correct = st.secrets['APP_PASSWORD']
+        except Exception:
+            _correct = ''
+        if _pwd == _correct:
+            st.session_state['authenticated'] = True
+            st.rerun()
+        else:
+            st.error('Incorrect password. Please try again.')
+    st.stop()
+
 def _load_tracker():
     try:
         if TRACKER_FILE.exists():
