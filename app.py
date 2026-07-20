@@ -1372,6 +1372,23 @@ def _read_xml(b):
         break
     return rows
 
+def _read_html_table(b):
+    from html.parser import HTMLParser
+    class _P(HTMLParser):
+        def __init__(self):
+            super().__init__(); self.rows=[]; self._row=None; self._cell=None
+        def handle_starttag(self,tag,attrs):
+            if tag=='tr': self._row=[]
+            elif tag in('td','th') and self._row is not None: self._cell=''
+        def handle_endtag(self,tag):
+            if tag=='tr' and self._row is not None:
+                self.rows.append(self._row); self._row=None
+            elif tag in('td','th') and self._row is not None and self._cell is not None:
+                self._row.append(self._cell.strip() or None); self._cell=None
+        def handle_data(self,data):
+            if self._cell is not None: self._cell+=data
+    p=_P(); p.feed(b.decode('utf-8',errors='replace')); return p.rows
+
 def _read_xlsx(b,hints):
     wb=openpyxl.load_workbook(io.BytesIO(b),data_only=True)
     ws=next((wb[n] for n in hints if n in wb.sheetnames),wb.active)
@@ -1379,7 +1396,25 @@ def _read_xlsx(b,hints):
 
 def _get_rows(b,hints):
     sniff=b[:200]
-    return _read_xml(b) if (b'<?xml' in sniff or b'<Workbook' in sniff) else _read_xlsx(b,hints)
+    if b'<?xml' in sniff or b'<Workbook' in sniff:
+        try:
+            return _read_xml(b)
+        except ET.ParseError:
+            pass  # fall through to HTML parser
+    if b'<html' in sniff.lower() or b'<table' in sniff.lower() or b'<HTML' in sniff:
+        try:
+            rows=_read_html_table(b)
+            if rows: return rows
+        except Exception:
+            pass
+    # Final fallback: try HTML on any XML-like file that failed strict parse
+    if b'<?xml' in sniff or b'<Workbook' in sniff:
+        try:
+            rows=_read_html_table(b)
+            if rows: return rows
+        except Exception:
+            pass
+    return _read_xlsx(b,hints)
 
 def parse_rec_detail(b):
     rows=_get_rows(b,['Rec Detail','ReconciliationDetailParen','Sheet1'])
