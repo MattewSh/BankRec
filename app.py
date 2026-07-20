@@ -1413,24 +1413,37 @@ def _read_xlsx(b,hints):
     return [[c.value for c in row] for row in ws.iter_rows()]
 
 def _get_rows(b,hints):
+    # Strip UTF-8 BOM if present
+    if b.startswith(b'\xef\xbb\xbf'): b=b[3:]
+    # Handle UTF-16 encoded files
+    if b[:2] in (b'\xff\xfe',b'\xfe\xff'):
+        try: b=b.decode('utf-16',errors='replace').encode('utf-8')
+        except Exception: pass
     sniff=b[:500]
-    is_text=b'<?xml' in sniff or b'<Workbook' in sniff or b'<html' in sniff.lower()
+    # Binary ZIP = real xlsx
+    if b[:2]==b'PK': return _read_xlsx(b,hints)
+    # Binary OLE2 = old binary .xls (try openpyxl, will fail gracefully)
+    if b[:8]==b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1': return _read_xlsx(b,hints)
+    is_text=(b'<?xml' in sniff or b'<Workbook' in sniff or
+             b'<html' in sniff.lower() or b'<table' in sniff.lower())
     if not is_text:
         return _read_xlsx(b,hints)
     # Try 1: strict SpreadsheetML XML
     try: return _read_xml(b)
-    except ET.ParseError: pass
+    except Exception: pass
     # Try 2: XML with HTML-entity cleanup
     try: return _read_xml_lenient(b)
-    except ET.ParseError: pass
-    # Try 3: HTML table parser (NetSuite HTML-as-XLS)
+    except Exception: pass
+    # Try 3: HTML table parser (handles NetSuite HTML-as-XLS)
     try:
         rows=_read_html_table(b)
         if rows: return rows
     except Exception: pass
-    # Never fall through to openpyxl for text-based files — raise a clear error
+    # Try 4: openpyxl as last resort (works if file is actually xlsx despite text sniff)
+    try: return _read_xlsx(b,hints)
+    except Exception: pass
     raise ValueError(
-        "Could not parse this file. In NetSuite, export as Excel (.xlsx) instead of .xls and try again."
+        "Could not parse this file. Please export from NetSuite as Excel (.xlsx) instead of .xls and try again."
     )
 
 def parse_rec_detail(b):
@@ -2295,10 +2308,16 @@ if st.button('⚙️  Generate Reconciliations',type='primary'):
             if m: bank_data['account']=m.group(0)
         if acct.get('manual_bal') is not None: bank_data['balance']=acct['manual_bal']
 
-        rec_bal,as_of,acc_name,rec_rows=parse_rec_detail(acct['rec'].read())
+        try:
+            rec_bal,as_of,acc_name,rec_rows=parse_rec_detail(acct['rec'].read())
+        except Exception as _e:
+            errors.append(f'**{label}** (Rec Detail): Parse error — {_e}. Export from NetSuite as .xlsx and retry.'); continue
         if rec_bal is None: errors.append(f'**{label}** (Rec Detail): Could not extract balance.'); continue
 
-        gl_bal,err,gl_rows=parse_gl(acct['gl'].read(),as_of)
+        try:
+            gl_bal,err,gl_rows=parse_gl(acct['gl'].read(),as_of)
+        except Exception as _e:
+            errors.append(f'**{label}** (GL): Parse error — {_e}. Export from NetSuite as .xlsx and retry.'); continue
         if gl_bal is None: errors.append(f'**{label}** (GL): {err}'); continue
 
         currency=''
